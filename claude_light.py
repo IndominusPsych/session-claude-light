@@ -6,8 +6,9 @@ Claude Code traffic light: one row per running Claude Code session.
   claude_light.py set running  -> (hooks) this session's row turns GREEN (working)
   claude_light.py set waiting  -> (hooks) this session's row turns RED (needs you)
   claude_light.py quit         -> (SessionEnd) remove this session's row
-  claude_light.py              -> open the light window by hand
-  claude_light.py plain        -> same, as a normal titled window (debugging)
+  claude_light.py              -> macOS: menu bar item (needs rumps); else floating window
+  claude_light.py window       -> force the floating window
+  claude_light.py plain        -> floating window with a title bar (debugging)
 
 Each hook receives JSON on stdin with the session_id and cwd, so every Claude
 Code window gets its own row labelled with the folder it runs in. Rows also
@@ -25,6 +26,7 @@ from pathlib import Path
 BASE = Path.home() / ".claude"
 SESS_DIR = BASE / "claude_lights"           # one JSON file per session
 LOG_FILE = BASE / "claude_light.log"
+VENV_PY = BASE / "lightenv" / "bin" / "python3"   # venv with rumps, used if present
 LOCK_PORT = 47821                             # held by the open window (single instance)
 POLL_MS = 250
 EXIT_AFTER_EMPTY_S = 3                        # close window after this long with no sessions
@@ -125,7 +127,8 @@ def ensure_gui() -> None:
         subprocess.Popen([exe, script], creationflags=flags, close_fds=True,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     else:
-        subprocess.Popen([sys.executable, script], start_new_session=True,
+        exe = str(VENV_PY) if VENV_PY.exists() else sys.executable
+        subprocess.Popen([exe, script], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
 
@@ -165,15 +168,89 @@ def live_sessions() -> list:
     return sessions
 
 
-def run_gui(plain: bool = False) -> None:
-    import tkinter as tk
-
+def take_lock():
+    """Single instance: hold a localhost port for as long as the UI lives."""
     lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         lock.bind(("127.0.0.1", LOCK_PORT))
         lock.listen(1)
+        return lock
     except OSError:
         print(f"Light already running (port {LOCK_PORT} in use).", file=sys.stderr)
+        return None
+
+
+def run_menubar() -> None:
+    """macOS menu bar item: one status icon, a dropdown row per session."""
+    import rumps                              # ImportError -> caller falls back
+    lock = take_lock()
+    if not lock:
+        return
+    try:                                      # menu bar only: no Dock icon
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().setActivationPolicy_(1)
+    except Exception:
+        pass
+
+    ICON = {"waiting": "🔴", "running": "🟢"}
+
+    class Light(rumps.App):
+        def __init__(self):
+            super().__init__("Claude Light", title="⚪", quit_button=None)
+            self.sig, self.blink = None, True
+            self.t0, self.empty_since = time.time(), None
+            self.timer = rumps.Timer(self.tick, 0.5)
+            self.timer.start()
+
+        def build(self, sessions):
+            self.menu.clear()
+            items = []
+            for r in sessions:
+                row = rumps.MenuItem(f"{ICON.get(r.get('state'), '⚪')}  {r['_title']}")
+                row.add(rumps.MenuItem(r["_path"]))            # no callback: greyed info line
+                row.add(rumps.MenuItem("Open folder in Finder",
+                        callback=lambda _, p=r["cwd"]: subprocess.Popen(["open", p])))
+                row.add(rumps.MenuItem("Dismiss",
+                        callback=lambda _, f=r["_file"]: f.unlink(missing_ok=True)))
+                items.append(row)
+            if not sessions:
+                items.append(rumps.MenuItem("No Claude sessions"))
+            items += [None, rumps.MenuItem("Quit", callback=lambda _: rumps.quit_application())]
+            self.menu.update(items)
+
+        def tick(self, _):
+            sessions = live_sessions()
+            sig = tuple((r["session_id"], r["_title"], r.get("state")) for r in sessions)
+            if sig != self.sig:
+                self.sig = sig
+                self.build(sessions)
+
+            waiting = sum(r.get("state") == "waiting" for r in sessions)
+            running = sum(r.get("state") == "running" for r in sessions)
+            self.blink = not self.blink
+            parts = []
+            if waiting:                                        # pulse while Claude needs you
+                parts.append(("🔴" if self.blink else "⭕") + str(waiting))
+            if running:
+                parts.append(f"🟢{running}")
+            self.title = " ".join(parts) or "⚪"
+
+            now = time.time()
+            if sessions:
+                self.empty_since = None
+            elif now - self.t0 > STARTUP_GRACE_S:
+                self.empty_since = self.empty_since or now
+                if now - self.empty_since >= EXIT_AFTER_EMPTY_S:
+                    rumps.quit_application()                   # last session closed
+
+    Light().run()
+
+
+def run_gui(plain: bool = False) -> None:
+    import tkinter as tk
+
+    lock = take_lock()
+    if not lock:
         return
 
     W, ROW_H, D, PAD = 290, 38, 18, 8
@@ -292,5 +369,11 @@ if __name__ == "__main__":
         ensure_gui()                           # reopens the light if it was closed
     elif cmd in ("quit", "end"):
         end_session(read_hook_input())
+    elif cmd in ("window", "plain") or sys.platform != "darwin":
+        run_gui(plain=cmd == "plain")
     else:
-        run_gui(plain="plain" in args)
+        try:
+            run_menubar()
+        except ImportError:
+            print("rumps not installed; using the floating window instead.", file=sys.stderr)
+            run_gui()
